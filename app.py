@@ -2,7 +2,11 @@
 MR-Stats web app. Start it with:   streamlit run app.py
 It opens in your browser at http://localhost:8501
 """
+import html
+import json
+import math
 import os
+from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -19,6 +23,50 @@ RED = "background-color: rgba(239,68,68,0.28)"
 YELLOW = "background-color: rgba(234,179,8,0.28)"
 
 
+CAT_ORDER = ["FG%", "FT%", "3PT%", "3PM", "PTS", "REB", "OREB", "DREB", "AST", "STL", "BLK", "TO", "A/TO", "DD", "TD"]
+
+CSS = """
+<style>
+.mr-card{border:1px solid rgba(128,128,128,.25);border-radius:18px;padding:22px 26px;margin:4px 0 18px;
+  background:linear-gradient(180deg,rgba(128,128,128,.08),rgba(128,128,128,.02))}
+.mr-week{text-align:center;font-size:.78rem;letter-spacing:.1em;text-transform:uppercase;opacity:.6;margin-bottom:10px}
+.mr-teams{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.mr-team{font-size:1.45rem;font-weight:800;line-height:1.2}
+.mr-team.right{text-align:right}
+.mr-rec{font-size:.85rem;font-weight:500;opacity:.6}
+.mr-vs{font-weight:700;opacity:.45;letter-spacing:.1em}
+.mr-scores{display:flex;justify-content:center;flex-wrap:wrap;gap:56px;margin-top:18px;text-align:center}
+.mr-label{font-size:.72rem;letter-spacing:.1em;text-transform:uppercase;opacity:.6;margin-bottom:2px}
+.mr-big{font-size:2.5rem;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+.mr-dim{opacity:.4;font-weight:500}
+.mr-big .mr-dim{font-size:1.2rem}
+.mr-badge{display:inline-block;padding:3px 11px;border-radius:999px;font-size:.78rem;font-weight:700;margin-top:6px;white-space:nowrap}
+.mr-badge.win{background:rgba(34,197,94,.18);color:#22c55e}
+.mr-badge.loss{background:rgba(239,68,68,.18);color:#f05252}
+.mr-badge.toss{background:rgba(234,179,8,.18);color:#d4a106}
+.mr-summary{margin:18px auto 0;max-width:760px;text-align:center;font-size:1.02rem;line-height:1.55;opacity:.92}
+.mr-cats{border:1px solid rgba(128,128,128,.25);border-radius:18px;overflow:hidden;margin-bottom:14px}
+.mr-row{display:grid;grid-template-columns:100px 1fr 1fr 1.3fr 120px;align-items:center;gap:14px;
+  padding:13px 20px;border-top:1px solid rgba(128,128,128,.14)}
+.mr-row.head{border-top:none;font-size:.7rem;text-transform:uppercase;letter-spacing:.09em;opacity:.6;
+  padding:11px 20px;background:rgba(128,128,128,.06)}
+.mr-cat{font-weight:800;font-size:1.05rem}
+.mr-sub{font-size:.68rem;font-weight:500;opacity:.55}
+.mr-pair{font-size:1.02rem;font-variant-numeric:tabular-nums}
+.mr-pair .lead{font-weight:800}
+.mr-pair .trail{opacity:.55}
+.mr-bar{height:8px;border-radius:999px;background:rgba(239,68,68,.35);overflow:hidden}
+.mr-bar>div{height:100%;background:#22c55e;border-radius:999px}
+.mr-pct{font-size:.72rem;opacity:.65;margin-top:5px}
+@media (max-width:760px){
+  .mr-row{grid-template-columns:62px 1fr 1fr 96px;gap:8px;padding:11px 12px}
+  .mr-hide-sm{display:none}
+  .mr-scores{gap:28px}.mr-big{font-size:1.9rem}.mr-team{font-size:1.1rem}
+}
+</style>
+"""
+
+
 # ------------------------------------------------------------------ data load
 
 @st.cache_resource(ttl=900, show_spinner="Loading your league from ESPN...")
@@ -27,6 +75,7 @@ def load_league():
     ctx = F.Ctx(league)
     ctx.fas = league.free_agents(size=150)
     ctx.compute_values(ctx.fas)
+    ctx.cats = sorted(ctx.cats, key=lambda c: CAT_ORDER.index(c) if c in CAT_ORDER else 99)
     ctx.ranks = F.compute_ranks(ctx)
     ctx.loaded_at = datetime.now()
     return ctx
@@ -82,6 +131,82 @@ def record_text(w, l, t):
 
 # ------------------------------------------------------------------ tabs
 
+BENCH_SLOTS = {12, 13}  # BE, IR
+
+
+@st.cache_data(ttl=120, show_spinner="Getting live stats from ESPN...")
+def live_totals(_ctx, team_ids, period, today_sp, days_in):
+    """Add up actual stats of players in ACTIVE lineup slots for every day of this matchup so far.
+    This is how ESPN's live matchup view is built; its cumulative total only updates after each day ends."""
+    league = _ctx.league
+    totals = {tid: {} for tid in team_ids}
+    filters = {"schedule": {"filterMatchupPeriodIds": {"value": [period]}}}
+    for sp in range(max(today_sp - days_in, 1), today_sp + 1):
+        data = league.espn_request.league_get(
+            params={"view": ["mMatchupScore", "mScoreboard"], "scoringPeriodId": sp},
+            headers={"x-fantasy-filter": json.dumps(filters)})
+        for m in data.get("schedule", []):
+            for side in ("home", "away"):
+                t = m.get(side) or {}
+                tid = t.get("teamId")
+                if tid not in totals:
+                    continue
+                for e in (t.get("rosterForCurrentScoringPeriod") or {}).get("entries", []):
+                    if e.get("lineupSlotId") in BENCH_SLOTS:
+                        continue
+                    player = (e.get("playerPoolEntry") or {}).get("player") or e.get("player") or {}
+                    for split in player.get("stats", []):
+                        if (split.get("statSourceId") == 0 and split.get("scoringPeriodId") == sp
+                                and split.get("statSplitTypeId", 5) == 5):
+                            for k, v in (split.get("stats") or {}).items():
+                                name = F.STATS_MAP.get(str(k))
+                                if name:
+                                    totals[tid][name] = totals[tid].get(name, 0) + v
+    return totals
+
+
+def project_detail(ctx, team, start, end):
+    """Lineup-capped projection that also tracks how many games each player gets."""
+    totals, used, possible, per = defaultdict(float), 0, 0, defaultdict(int)
+    day = start.date()
+    while day <= end.date():
+        playing = [p for p in team.roster
+                   if not F.is_out(p) and ctx.avg(p)
+                   and any(g[0].date() == day for g in ctx.games(p, start, end))]
+        possible += len(playing)
+        for p in sorted(playing, key=ctx.val, reverse=True)[: ctx.slots]:
+            per[id(p)] += 1
+            used += 1
+            ctx._sum([p], totals)
+        day += timedelta(days=1)
+    return totals, used, possible, per
+
+
+def _phi(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+NOISE = {"PTS": 2.5, "REB": 1.4, "AST": 1.4, "3PM": 1.3, "STL": 1.1, "BLK": 1.2, "TO": 1.2}
+
+
+def win_chance(ctx, c, mine, theirs, rest_me, rest_op, sofar_me, sofar_op):
+    """Rough chance you win category c, from projected totals and how much is still to be played."""
+    if c in F.PCT_PARTS:
+        m, a = F.PCT_PARTS[c]
+
+        def var(p, rest, sofar):
+            att = sofar[a] + rest[a]
+            return rest[a] * p * (1 - p) / att ** 2 if att else 0
+        v = var(mine, rest_me, sofar_me) + var(theirs, rest_op, sofar_op)
+    else:
+        k = NOISE.get(c, 1.3)
+        v = k * (rest_me[c] + rest_op[c])
+    diff = (theirs - mine) if c in ctx.reverse else (mine - theirs)
+    if v <= 0:
+        return 1.0 if diff > 0 else 0.0 if diff < 0 else 0.5
+    return _phi(diff / math.sqrt(v))
+
+
 def tab_matchup(ctx):
     cmp = ctx.league.currentMatchupPeriod
     opp = F.opponent(ctx.me, cmp)
@@ -90,52 +215,230 @@ def tab_matchup(ctx):
         return None
     now = datetime.now()
     start, end = F.matchup_window(now)
-    live = live_scores(ctx, {ctx.me.team_id, opp.team_id})
+    ids = (ctx.me.team_id, opp.team_id)
+    rest_me, used_me, poss_me, per_me = project_detail(ctx, ctx.me, now, end)
+    rest_op, used_op, poss_op, per_op = project_detail(ctx, opp, now, end)
+    sofar_me, done_me, _, _ = project_detail(ctx, ctx.me, start, now)
+    sofar_op, done_op, _, _ = project_detail(ctx, opp, start, now)
+    games_started = done_me + done_op > 0
 
-    rest_me, used_me, poss_me = ctx.project(ctx.me, now, end)
-    rest_op, used_op, _ = ctx.project(opp, now, end)
-    sofar_me, _, _ = ctx.project(ctx.me, start, now)
-    sofar_op, _, _ = ctx.project(opp, start, now)
+    def empty(d):
+        return not any(any(v for v in team.values()) for team in d.values())
+
+    live_source = None
+    try:
+        today_sp = getattr(ctx.league, "scoringPeriodId", None) or ctx.league.current_week
+        mine_live = live_totals(ctx, ids, cmp, today_sp, (now.date() - start.date()).days)
+        if games_started and empty(mine_live):
+            mine_live = None  # games have started but nothing came back: don't trust it
+        else:
+            live_source = "box"
+    except Exception:
+        mine_live = None
+    live = {}
+    if mine_live is None:
+        live = live_scores(ctx, set(ids))
+        if live and not (games_started and empty(live)):
+            live_source = "espn"
+        else:
+            live = {}
+    has_live = live_source is not None
 
     def final(tid, rest, sofar, c):
+        if mine_live:  # real stats so far + projection for games not yet started
+            done = defaultdict(float, mine_live.get(tid, {}))
+            both = defaultdict(float)
+            for k in set(rest) | set(done):
+                both[k] = rest[k] + done[k]
+            return ctx.cat_value(done, c), ctx.cat_value(both, c)
         cur = live.get(tid, {}).get(c)
-        if cur is None:
-            return None, ctx.cat_value(rest, c)
+        if cur is None:  # no live score: count games already played as projections too
+            both = defaultdict(float)
+            for k in set(rest) | set(sofar):
+                both[k] = rest[k] + sofar[k]
+            return None, ctx.cat_value(both, c)
         if c in F.PCT_PARTS:
             m, a = F.PCT_PARTS[c]
             att = sofar[a] + rest[a]
             return cur, ((cur * sofar[a] + rest[m]) / att) if att else cur
         return cur, cur + rest[c]
 
-    now_me, now_op, proj_me, proj_op = {}, {}, {}, {}
+    if mine_live:
+        sofar_me = defaultdict(float, mine_live.get(ctx.me.team_id, {}))
+        sofar_op = defaultdict(float, mine_live.get(opp.team_id, {}))
+    now_me, now_op, proj_me, proj_op, chance = {}, {}, {}, {}, {}
     for c in ctx.cats:
         now_me[c], proj_me[c] = final(ctx.me.team_id, rest_me, sofar_me, c)
         now_op[c], proj_op[c] = final(opp.team_id, rest_op, sofar_op, c)
-    rows, (w, l, t) = compare_rows(ctx, proj_me, proj_op)
+        chance[c] = win_chance(ctx, c, proj_me[c], proj_op[c], rest_me, rest_op, sofar_me, sofar_op)
 
-    st.subheader(f"Week {cmp}: {F.name_of(ctx.me)} vs {F.name_of(opp)}")
-    st.caption(f"{start:%a %b %d} – {end:%a %b %d}. Projection = live score + your best "
-               f"{ctx.slots} healthy players for each remaining game.")
-    a, b, c_, d = st.columns(4)
-    a.metric("Projected result", record_text(w, l, t))
-    b.metric("Your games left", used_me)
-    c_.metric("Their games left", used_op)
-    d.metric("Wasted bench games", poss_me - used_me,
-             help="Games by your players that won't count because your lineup is full")
+    def score(a, b):
+        w = l = t = 0
+        for c in ctx.cats:
+            if a[c] is None or b[c] is None:
+                continue
+            r = ctx.better(c, a[c], b[c])
+            w, l, t = w + (r == 1), l + (r == -1), t + (r == 0)
+        return w, l, t
 
-    df = pd.DataFrame([{
-        "Category": c,
-        "You now": F.fmt(c, now_me[c]) if now_me[c] is not None else "–",
-        "Them now": F.fmt(c, now_op[c]) if now_op[c] is not None else "–",
-        "You (proj)": F.fmt(c, a_),
-        "Them (proj)": F.fmt(c, b_),
-        "Edge": e,
-    } for c, a_, b_, e in rows])
-    st.dataframe(df.style.map(edge_style, subset=["Edge"]), hide_index=True, width="stretch")
-    toss = [r[0] for r in rows if "toss-up" in r[3]]
-    if toss:
-        st.info(f"Toss-ups: **{', '.join(toss)}**. These are the categories a streamer or lineup tweak can flip. "
-                "Check the Free Agents tab with these selected as focus categories.")
+    me_name, op_name = F.name_of(ctx.me), F.name_of(opp)
+    pw, pl, pt = score(proj_me, proj_op)
+    cw, cl, ct = score(now_me, now_op) if has_live else (None, None, None)
+    E = html.escape
+
+    def outlook(p):
+        if p >= 0.85:
+            return "win", "Locked in"
+        if p >= 0.65:
+            return "win", "Likely win"
+        if p > 0.35:
+            return "toss", "Toss-up"
+        if p > 0.15:
+            return "loss", "Likely loss"
+        return "loss", "Out of reach"
+
+    verdict = "win" if pw > pl else "loss" if pl > pw else "toss"
+    verdict_txt = {"win": "Projected WIN", "loss": "Projected LOSS", "toss": "Projected TIE"}[verdict]
+
+    # ---- plain-English summary ----
+    parts = []
+    if has_live:
+        if cw > cl:
+            parts.append(f"You're <b>leading {cw}–{cl}</b> right now")
+        elif cl > cw:
+            parts.append(f"You're <b>trailing {cw}–{cl}</b> right now")
+        else:
+            parts.append(f"It's <b>tied {cw}–{cl}</b> right now")
+    diff = used_me - used_op
+    if diff:
+        parts.append(f"you have <b>{abs(diff)} {'more' if diff > 0 else 'fewer'} games left</b> ({used_me} vs {used_op})")
+    else:
+        parts.append(f"you both have <b>{used_me} games left</b>")
+    summary = ", but " if (has_live and cl > cw and diff > 0) else ", and "
+    summary = summary.join(parts) + "."
+    summary += f" By Sunday you're projected to <b>{'win' if verdict == 'win' else 'lose' if verdict == 'loss' else 'tie'} {pw}–{pl}" \
+               + (f"–{pt}" if pt else "") + "</b>."
+    swing = [c for c in ctx.cats if 0.35 < chance[c] < 0.65]
+    if swing:
+        summary += f" Categories to fight for: <b>{', '.join(swing)}</b>."
+
+    now_block = (f'<div><div class="mr-label">Right now</div><div class="mr-big">{cw}–{cl}–{ct}</div></div>'
+                 if has_live else "")
+    st.markdown(f"""
+<div class="mr-card">
+  <div class="mr-week">Week {cmp} · {start:%b %d} – {end:%b %d}</div>
+  <div class="mr-teams">
+    <div class="mr-team">{E(me_name)}<div class="mr-rec">{ctx.me.wins}-{ctx.me.losses}-{ctx.me.ties}</div></div>
+    <div class="mr-vs">VS</div>
+    <div class="mr-team right">{E(op_name)}<div class="mr-rec">{opp.wins}-{opp.losses}-{opp.ties}</div></div>
+  </div>
+  <div class="mr-scores">
+    {now_block}
+    <div><div class="mr-label">Projected final</div><div class="mr-big">{pw}–{pl}–{pt}</div>
+         <span class="mr-badge {verdict}">{verdict_txt}</span></div>
+    <div><div class="mr-label">Games left</div><div class="mr-big">{used_me}<span class="mr-dim"> vs </span>{used_op}</div></div>
+  </div>
+  <div class="mr-summary">{summary}</div>
+</div>
+""", unsafe_allow_html=True)
+
+    # ---- one row per category ----
+    def pair(c, a, b):
+        if a is None or b is None:
+            return '<span class="mr-dim">–</span>'
+        r = ctx.better(c, a, b)
+        ca = "lead" if r == 1 else "trail" if r == -1 else ""
+        cb = "lead" if r == -1 else "trail" if r == 1 else ""
+        def show(v):
+            return F.fmt(c, v) if c in F.PCT_PARTS else f"{v:,.0f}"
+        return (f'<span class="{ca}">{show(a)}</span><span class="mr-dim"> – </span>'
+                f'<span class="{cb}">{show(b)}</span>')
+
+    rows_html = []
+    for c in ctx.cats:
+        kind, label = outlook(chance[c])
+        pct = round(chance[c] * 100)
+        note = '<div class="mr-sub">lower is better</div>' if c in ctx.reverse else ""
+        rows_html.append(f"""
+  <div class="mr-row">
+    <div class="mr-cat">{c}{note}</div>
+    <div class="mr-pair">{pair(c, now_me[c], now_op[c])}</div>
+    <div class="mr-pair">{pair(c, proj_me[c], proj_op[c])}</div>
+    <div class="mr-hide-sm"><div class="mr-bar"><div style="width:{pct}%"></div></div>
+         <div class="mr-pct">{pct}% chance you win</div></div>
+    <div><span class="mr-badge {kind}">{label}</span></div>
+  </div>""")
+    st.markdown(f"""
+<div class="mr-cats">
+  <div class="mr-row head">
+    <div>Category</div><div>Now · you – them</div><div>Sunday · you – them</div>
+    <div class="mr-hide-sm">Your chances</div><div>Outlook</div>
+  </div>
+  {''.join(rows_html)}
+</div>
+""", unsafe_allow_html=True)
+
+    with st.expander("How is this calculated?"):
+        st.markdown(
+            f"- **Now** = real stats from players in your active lineup this week (bench and IR don't count, "
+            f"just like ESPN). Refreshes every 2 minutes.\n"
+            f"- **Sunday** = now + each healthy player's last-15-day average for every game left, using your "
+            f"best {ctx.slots} players on busy days.\n"
+            f"- **Chance you win** is an estimate based on the projected gap and how many games are left, so "
+            f"categories swing more early in the week.\n"
+            f"- Games played so far (lineup-capped): you {done_me}, them {done_op}."
+            + ("" if live_source == "box" else
+               "\n- ⚠️ Live stats weren't available, so games already played are estimated from averages."))
+
+
+    # ---- games remaining by day ----
+    days = [(now + timedelta(days=i)).date() for i in range((end.date() - now.date()).days + 1)]
+
+    def per_day(team):
+        out = {}
+        for d in days:
+            ds = datetime.combine(d, datetime.min.time())
+            de = datetime.combine(d, datetime.max.time())
+            _, left, _, _ = project_detail(ctx, team, max(ds, now), de)
+            if d == now.date():
+                _, played, _, _ = project_detail(ctx, team, ds, now)
+                out[f"{d:%a %d} (today)"] = f"{played} started · {left} left"
+            else:
+                out[f"{d:%a %d}"] = str(left)
+        return out
+    st.markdown("#### Games left each day")
+    st.caption("Only games that will count: if more players play than you have starting spots, the extras are left out. "
+               "Games that already tipped off today are part of the live score.")
+    st.dataframe(pd.DataFrame([{"Team": me_name, **per_day(ctx.me), "Total left": str(used_me)},
+                               {"Team": op_name, **per_day(opp), "Total left": str(used_op)}]),
+                 hide_index=True, width="stretch")
+
+    # ---- player breakdowns ----
+    def player_table(team, per):
+        rows = []
+        for p in sorted(team.roster, key=lambda p: (-per.get(id(p), 0), -ctx.val(p))):
+            g = per.get(id(p), 0)
+            sched = len(ctx.games(p, now, end))
+            st_ = "IR" if getattr(p, "lineupSlot", "") == "IR" else F.short_status(p)
+            row = {"Player": p.name, "Status": st_, "Games left": g,
+                   "Sitting": max(sched - g, 0) if not F.is_out(p) else 0}
+            line = ctx._sum([p])
+            for c in ctx.cats:
+                row[c] = F.fmt(c, ctx.cat_value(line, c)) if c in F.PCT_PARTS else F.fmt(c, line[c] * g)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    def status_style(v):
+        return RED if v in ("OUT", "IR", "SUS") else YELLOW if v else ""
+
+    st.markdown("#### Who's carrying the rest of your week")
+    st.caption("What each player is projected to add from here to Sunday. \"Sitting\" = games they'll miss "
+               "because your lineup is full that day.")
+    st.dataframe(player_table(ctx.me, per_me).style.map(status_style, subset=["Status"]),
+                 hide_index=True, width="stretch")
+    with st.expander(f"See {op_name}'s players"):
+        st.dataframe(player_table(opp, per_op).style.map(status_style, subset=["Status"]),
+                     hide_index=True, width="stretch")
     return opp
 
 
@@ -308,6 +611,7 @@ def tab_league(ctx):
 # ------------------------------------------------------------------ page
 
 def main():
+    st.markdown(CSS, unsafe_allow_html=True)
     st.title("🏀 MR-Stats")
     if not cookies_ok():
         st.error("No ESPN cookies found. In Terminal, run `python main.py` once to set them up, then refresh this page.")
