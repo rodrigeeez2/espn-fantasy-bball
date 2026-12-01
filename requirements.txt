@@ -1,3 +1,6 @@
 espn_api
 python-dotenv
 streamlit
+anthropic
+numpy
+scipy
