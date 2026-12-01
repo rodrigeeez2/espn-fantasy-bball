@@ -1,2 +1,3 @@
 espn_api
 python-dotenv
+streamlit
